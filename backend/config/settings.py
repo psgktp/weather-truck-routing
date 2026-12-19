@@ -153,10 +153,13 @@ UPSTREAM_QUOTA_LIMITS = {
     "tomtom-routing": quota_limits("UPSTREAM_QUOTA_TOMTOM_ROUTING", "12,60,150"),
     "tomtom-geocoding": quota_limits("UPSTREAM_QUOTA_TOMTOM_GEOCODING", "45,140,350"),
     "open-meteo": quota_limits("UPSTREAM_QUOTA_OPEN_METEO", "160,700,2200"),
+    "visual-crossing": quota_limits("UPSTREAM_QUOTA_VISUAL_CROSSING", "60,300,900"),
 }
 
 # External API configuration
 TOMTOM_API_KEY = os.environ.get("TOMTOM_API_KEY", "").strip()
 TOMTOM_GEOCODE_BASE_URL = "https://api.tomtom.com/search/2/geocode"
 TOMTOM_ROUTING_BASE_URL = "https://api.tomtom.com/routing/1/calculateRoute"
+VISUAL_CROSSING_API_KEY = os.environ.get("VISUAL_CROSSING_API_KEY", "").strip()
+VISUAL_CROSSING_BASE_URL = "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline"
 EXTERNAL_API_TIMEOUT_SECONDS = int(os.environ.get("EXTERNAL_API_TIMEOUT_SECONDS", "25"))

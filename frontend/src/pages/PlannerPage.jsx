@@ -128,12 +128,32 @@ export function PlannerPage() {
             ) : null}
           </section>
         </div>
-        <p className="mt-3 text-xs text-slate-600">
-          Routing and address data © <a className="underline" href="https://www.tomtom.com/">TomTom</a>.
-          {" "}Forecast data by <a className="underline" href="https://open-meteo.com/">Open-Meteo</a>
-          {" "}(<a className="underline" href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>),
-          converted to US units and sampled by this planner.
-        </p>
+        {(() => {
+          const allSources = new Set([
+            ...(planResult?.metadata?.weather_sources || []),
+            ...(forecastData?.metadata?.weather_sources || []),
+          ]);
+          const hasVC = allSources.has("Visual Crossing");
+          const hasOM = allSources.size === 0 || allSources.has("Open-Meteo");
+          return (
+            <p className="mt-3 text-xs text-slate-600">
+              Routing and address data © <a className="underline" href="https://www.tomtom.com/">TomTom</a>.
+              {hasOM ? (
+                <>
+                  {" "}Forecast data by <a className="underline" href="https://open-meteo.com/">Open-Meteo</a>
+                  {" "}(<a className="underline" href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)
+                </>
+              ) : null}
+              {hasVC ? (
+                <>
+                  {hasOM ? "; fallback forecast" : " Forecast"} data powered by{" "}
+                  <a className="underline" href="https://www.visualcrossing.com/">Visual Crossing</a>
+                </>
+              ) : null}
+              , converted to US units and sampled by this planner.
+            </p>
+          );
+        })()}
       </main>
     </div>
   );

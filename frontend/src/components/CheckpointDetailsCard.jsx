@@ -35,6 +35,14 @@ export function CheckpointDetailsCard({ checkpoint, activeTimezone, onClose }) {
           </div>
           <p className="mt-0.5 text-[11px] text-slate-500">
             {checkpoint.latitude.toFixed(4)}, {checkpoint.longitude.toFixed(4)}
+            {weather.source ? (
+              <>
+                {" · "}
+                <span>
+                  Source: <strong className="font-medium text-slate-700">{weather.source}</strong>
+                </span>
+              </>
+            ) : null}
           </p>
         </div>
 

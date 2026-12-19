@@ -7,11 +7,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from routing_api.exceptions import ExternalServiceError
+from routing_api.services.visual_crossing import VISUAL_CROSSING_PROVIDER
 from routing_api.services.weather import (
     MAX_FORECAST_DAYS,
+    PRIMARY_PROVIDER,
     _ceil_hour_utc,
     _nearest_hour_utc,
-    fetch_hourly_forecasts,
+    fetch_hourly_forecasts_with_stats,
 )
 
 MAX_CORRIDOR_SAMPLES = 40
@@ -214,9 +216,10 @@ def build_corridor_forecast(
     cells, sampling_meta = generate_corridor_grid(routes)
     coords = [(c["latitude"], c["longitude"]) for c in cells]
 
-    forecasts_by_coord, api_calls = fetch_hourly_forecasts(
+    forecasts_by_coord, stats = fetch_hourly_forecasts_with_stats(
         coords, forecast_days=forecast_days
     )
+    api_calls = stats["weather_api_calls"]
 
     frame_datetimes = [
         reference_utc + timedelta(hours=h) for h in range(FORECAST_HOURS_COUNT)
@@ -233,6 +236,7 @@ def build_corridor_forecast(
         coord_key = (round(cell["latitude"], 3), round(cell["longitude"], 3))
         forecast = forecasts_by_coord.get(coord_key) or {}
         by_hour = forecast.get("by_hour") or {}
+        cell_source = forecast.get("provider") or PRIMARY_PROVIDER if forecast else None
 
         wind_arr: list[float | None] = []
         rain_arr: list[float | None] = []
@@ -271,6 +275,7 @@ def build_corridor_forecast(
                 "cell_id": cell["cell_id"],
                 "latitude": cell["latitude"],
                 "longitude": cell["longitude"],
+                "source": cell_source,
                 "wind": wind_arr,
                 "rain": rain_arr,
                 "snow": snow_arr,
@@ -298,6 +303,14 @@ def build_corridor_forecast(
             f"Requested 48-hour forecast window extends beyond Open-Meteo's {MAX_FORECAST_DAYS}-day forecast horizon."
         )
 
+    weather_sources = stats["weather_sources"]
+    if weather_sources == [VISUAL_CROSSING_PROVIDER]:
+        source_label = "Visual Crossing Timeline Weather API"
+    elif VISUAL_CROSSING_PROVIDER in weather_sources and PRIMARY_PROVIDER in weather_sources:
+        source_label = "Open-Meteo Weather Forecast API & Visual Crossing Timeline Weather API"
+    else:
+        source_label = "Open-Meteo Weather Forecast API"
+
     return {
         "reference_time": reference_utc.isoformat(),
         "timestamps": timestamps,
@@ -316,10 +329,14 @@ def build_corridor_forecast(
             "complete": complete,
             "frame_available_cells": frame_available_counts,
         },
-        "source": "Open-Meteo Weather Forecast API",
+        "source": source_label,
         "warnings": warnings,
         "metadata": {
             "weather_api_calls": api_calls,
+            "open_meteo_api_calls": stats["open_meteo_api_calls"],
+            "visual_crossing_api_calls": stats["visual_crossing_api_calls"],
+            "weather_sources": weather_sources,
+            "fallback_used": stats["fallback_used"],
             "forecast_days_requested": forecast_days,
             "cached": api_calls == 0,
         },

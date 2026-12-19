@@ -31,7 +31,7 @@ export function StatusBanner({
           />
           <span>
             Calculating truck routes, generating checkpoints, and fetching
-            hourly Open-Meteo forecasts...
+            hourly weather forecasts...
           </span>
         </div>
       ) : null}
@@ -83,6 +83,26 @@ export function StatusBanner({
             aria-hidden="true"
           />
           <span>{planResult.message}</span>
+        </div>
+      ) : null}
+
+      {planResult?.metadata?.fallback_used ? (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-950"
+        >
+          <Info
+            className="mt-0.5 h-4 w-4 shrink-0 text-sky-700"
+            aria-hidden="true"
+          />
+          <span>
+            Weather source notice: Primary provider (Open-Meteo) was unavailable;
+            checkpoint forecasts were supplied by{" "}
+            <strong>
+              {(planResult.metadata.weather_sources || ["Visual Crossing"]).join(" & ")}
+            </strong>
+            .
+          </span>
         </div>
       ) : null}
 

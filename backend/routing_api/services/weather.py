@@ -20,15 +20,22 @@ from django.conf import settings
 
 from routing_api.exceptions import (
     ExternalServiceError,
+    QuotaExceededError,
     UnexpectedUpstreamResponseError,
     UpstreamRateLimitError,
     UpstreamTimeoutError,
 )
-
+from routing_api.services.config import is_visual_crossing_configured
 from routing_api.services.quota import reserve_upstream_quota
+from routing_api.services.visual_crossing import (
+    MAX_FORECAST_DAYS as VC_MAX_FORECAST_DAYS,
+    VISUAL_CROSSING_PROVIDER,
+    fetch_visual_crossing_forecasts,
+)
 
 logger = logging.getLogger(__name__)
 
+PRIMARY_PROVIDER = "Open-Meteo"
 OPEN_METEO_BASE_URL = "https://api.open-meteo.com/v1/forecast"
 HOURLY_VARIABLES = ("wind_speed_10m", "rain", "showers", "snowfall")
 MAX_COORDS_PER_BATCH = 40
@@ -38,24 +45,24 @@ CACHE_TTL_SECONDS = 900  # 15 minutes
 MAX_RETRIES = 2
 MAX_RETRY_AFTER_SECONDS = 86400
 REDIS_FORECAST_KEY_PREFIX = "weather-truck-routing:forecast"
-REDIS_COOLDOWN_KEY_PREFIX = "weather-truck-routing:cooldown:open-meteo"
+REDIS_COOLDOWN_KEY_PREFIX = "weather-truck-routing:cooldown"
 
 
-def _cooldown_redis_key() -> str:
+def _cooldown_redis_key(provider: str = "open-meteo") -> str:
     scope = (os.environ.get("RENDER_SERVICE_ID", "") or "default").strip()
-    return f"{REDIS_COOLDOWN_KEY_PREFIX}:{scope}"
+    return f"{REDIS_COOLDOWN_KEY_PREFIX}:{provider}:{scope}"
 
 _CACHE_LOCK = threading.Lock()
 _FORECAST_CACHE: OrderedDict[tuple[float, float], tuple[float, int, dict[str, Any]]] = OrderedDict()
-_OPEN_METEO_COOLDOWN_UNTIL = 0.0
+_PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {"open-meteo": 0.0, "visual-crossing": 0.0}
 
 
 def clear_weather_cache() -> None:
-    """Clear the bounded weather cache and upstream cooldown (useful for testing)."""
-    global _OPEN_METEO_COOLDOWN_UNTIL
+    """Clear the bounded weather cache and upstream cooldowns (useful for testing)."""
     with _CACHE_LOCK:
         _FORECAST_CACHE.clear()
-        _OPEN_METEO_COOLDOWN_UNTIL = 0.0
+        for provider in _PROVIDER_COOLDOWN_UNTIL:
+            _PROVIDER_COOLDOWN_UNTIL[provider] = 0.0
 
 
 def _redis_cache_config() -> tuple[str, str] | None:
@@ -161,14 +168,14 @@ def _extract_rate_limit_reason(response: Any) -> str | None:
     return None
 
 
-def _get_active_cooldown_seconds(now_epoch: float) -> int | None:
-    """Return remaining Open-Meteo cooldown seconds if an upstream retry interval is active."""
-    global _OPEN_METEO_COOLDOWN_UNTIL
+def _get_active_cooldown_seconds(now_epoch: float, provider: str = "open-meteo") -> int | None:
+    """Return remaining cooldown seconds if a provider's retry interval is active."""
     with _CACHE_LOCK:
-        if _OPEN_METEO_COOLDOWN_UNTIL > now_epoch:
-            return max(1, min(MAX_RETRY_AFTER_SECONDS, math.ceil(_OPEN_METEO_COOLDOWN_UNTIL - now_epoch)))
+        until = _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0)
+        if until > now_epoch:
+            return max(1, min(MAX_RETRY_AFTER_SECONDS, math.ceil(until - now_epoch)))
 
-    res = _redis_pipeline([["GET", _cooldown_redis_key()]])
+    res = _redis_pipeline([["GET", _cooldown_redis_key(provider)]])
     if res and isinstance(res[0], (str, int, float)):
         try:
             until_epoch = float(res[0])
@@ -176,20 +183,27 @@ def _get_active_cooldown_seconds(now_epoch: float) -> int | None:
             return None
         if until_epoch > now_epoch:
             with _CACHE_LOCK:
-                _OPEN_METEO_COOLDOWN_UNTIL = max(_OPEN_METEO_COOLDOWN_UNTIL, until_epoch)
+                _PROVIDER_COOLDOWN_UNTIL[provider] = max(
+                    _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0), until_epoch
+                )
             return max(1, min(MAX_RETRY_AFTER_SECONDS, math.ceil(until_epoch - now_epoch)))
     return None
 
 
-def _record_open_meteo_cooldown(retry_after: int | None, now_epoch: float) -> None:
-    """Persist Open-Meteo's retry interval locally and across workers when provided."""
-    global _OPEN_METEO_COOLDOWN_UNTIL
+def _record_provider_cooldown(provider: str, retry_after: int | None, now_epoch: float) -> None:
+    """Persist a provider's retry interval locally and across workers when provided."""
     if retry_after is None or retry_after <= 0:
         return
     until_epoch = now_epoch + retry_after
     with _CACHE_LOCK:
-        _OPEN_METEO_COOLDOWN_UNTIL = max(_OPEN_METEO_COOLDOWN_UNTIL, until_epoch)
-    _redis_pipeline([["SET", _cooldown_redis_key(), f"{until_epoch:.3f}", "EX", retry_after]])
+        _PROVIDER_COOLDOWN_UNTIL[provider] = max(
+            _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0), until_epoch
+        )
+    _redis_pipeline([["SET", _cooldown_redis_key(provider), f"{until_epoch:.3f}", "EX", retry_after]])
+
+
+def _record_open_meteo_cooldown(retry_after: int | None, now_epoch: float) -> None:
+    _record_provider_cooldown("open-meteo", retry_after, now_epoch)
 
 
 def _rate_limit_message(retry_after: int | None) -> str:
@@ -302,6 +316,7 @@ def _normalize_location_forecast(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "latitude": raw.get("latitude"),
         "longitude": raw.get("longitude"),
+        "provider": PRIMARY_PROVIDER,
         "hours": ordered_hours,
         "by_hour": by_hour,
     }
@@ -394,15 +409,36 @@ def _request_open_meteo_batch(
     raise ExternalServiceError("Weather service request failed.") from last_exc
 
 
-def fetch_hourly_forecasts(
+def _store_forecast_entries(
+    entries: dict[tuple[float, float], dict[str, Any]],
+    cached_days: int,
+    now_epoch: float,
+) -> None:
+    """Store normalized forecasts in the bounded local LRU cache and shared Redis."""
+    if not entries:
+        return
+    redis_writes: list[list[Any]] = []
+    with _CACHE_LOCK:
+        for coord, normalized in entries.items():
+            _FORECAST_CACHE[coord] = (now_epoch, cached_days, normalized)
+            _FORECAST_CACHE.move_to_end(coord)
+            while len(_FORECAST_CACHE) > CACHE_MAX_ENTRIES:
+                _FORECAST_CACHE.popitem(last=False)
+            redis_writes.append([
+                "SET",
+                _forecast_redis_key(coord),
+                json.dumps({"fetched_at": now_epoch, "days": cached_days, "data": normalized}),
+                "EX",
+                CACHE_TTL_SECONDS,
+            ])
+    _redis_pipeline(redis_writes)
+
+
+def fetch_hourly_forecasts_with_stats(
     coordinates: list[tuple[float, float]],
     forecast_days: int = 3,
-) -> tuple[dict[tuple[float, float], dict[str, Any]], int]:
-    """Fetch and cache normalized hourly forecasts for unique coordinates.
-
-    Returns (forecasts_by_coord_key, api_calls_made).
-    Designed for reuse by both checkpoint risk evaluation and the 0-48h heatmap.
-    """
+) -> tuple[dict[tuple[float, float], dict[str, Any]], dict[str, Any]]:
+    """Fetch and cache normalized hourly forecasts with automatic Visual Crossing failover."""
     clamped_days = max(1, min(MAX_FORECAST_DAYS, int(forecast_days)))
     unique_keys: list[tuple[float, float]] = []
     seen: set[tuple[float, float]] = set()
@@ -429,7 +465,7 @@ def fetch_hourly_forecasts(
             else:
                 missing_keys.append(key)
 
-    # Check shared Redis cache for cross-worker reuse before hitting Open-Meteo.
+    # Check shared Redis cache for cross-worker reuse before hitting upstream APIs.
     if missing_keys:
         redis_results = _redis_pipeline([["GET", _forecast_redis_key(k)] for k in missing_keys])
         if redis_results is not None:
@@ -463,37 +499,111 @@ def fetch_hourly_forecasts(
                         still_missing.append(key)
             missing_keys = still_missing
 
-    if missing_keys:
-        cooldown = _get_active_cooldown_seconds(now_epoch)
+    om_calls = 0
+    vc_calls = 0
+    remaining_keys = list(missing_keys)
+    primary_error: Exception | None = None
+
+    if remaining_keys:
+        cooldown = _get_active_cooldown_seconds(now_epoch, "open-meteo")
         if cooldown is not None:
-            raise UpstreamRateLimitError(_rate_limit_message(cooldown), retry_after=cooldown)
+            primary_error = UpstreamRateLimitError(_rate_limit_message(cooldown), retry_after=cooldown)
+        else:
+            for start in range(0, len(missing_keys), MAX_COORDS_PER_BATCH):
+                batch = missing_keys[start : start + MAX_COORDS_PER_BATCH]
+                try:
+                    raw_batch = _request_open_meteo_batch(batch, clamped_days)
+                    om_calls += 1
+                    batch_entries = {
+                        coord: _normalize_location_forecast(raw_loc)
+                        for coord, raw_loc in zip(batch, raw_batch)
+                    }
+                    results.update(batch_entries)
+                    _store_forecast_entries(batch_entries, clamped_days, time.time())
+                    remaining_keys = missing_keys[start + len(batch) :]
+                except QuotaExceededError:
+                    raise
+                except (UpstreamRateLimitError, UpstreamTimeoutError, ExternalServiceError) as exc:
+                    primary_error = exc
+                    logger.warning(
+                        "Open-Meteo unavailable (%s); checking Visual Crossing fallback for %d location(s).",
+                        exc.error_code,
+                        len(remaining_keys),
+                    )
+                    break
 
-    api_calls = 0
-    for start in range(0, len(missing_keys), MAX_COORDS_PER_BATCH):
-        batch = missing_keys[start : start + MAX_COORDS_PER_BATCH]
-        raw_batch = _request_open_meteo_batch(batch, clamped_days)
-        api_calls += 1
+    if remaining_keys and primary_error is not None:
+        if not is_visual_crossing_configured():
+            raise primary_error
 
-        now_epoch = time.time()
-        redis_writes: list[list[Any]] = []
-        with _CACHE_LOCK:
-            for coord, raw_loc in zip(batch, raw_batch):
-                normalized = _normalize_location_forecast(raw_loc)
-                results[coord] = normalized
-                _FORECAST_CACHE[coord] = (now_epoch, clamped_days, normalized)
-                _FORECAST_CACHE.move_to_end(coord)
-                while len(_FORECAST_CACHE) > CACHE_MAX_ENTRIES:
-                    _FORECAST_CACHE.popitem(last=False)
-                redis_writes.append([
-                    "SET",
-                    _forecast_redis_key(coord),
-                    json.dumps({"fetched_at": now_epoch, "days": clamped_days, "data": normalized}),
-                    "EX",
-                    CACHE_TTL_SECONDS,
-                ])
-        _redis_pipeline(redis_writes)
+        vc_cooldown = _get_active_cooldown_seconds(time.time(), "visual-crossing")
+        if vc_cooldown is not None:
+            raise UpstreamRateLimitError(
+                f"Both Open-Meteo and Visual Crossing weather services are temporarily rate-limited. Please try again in {vc_cooldown}s.",
+                retry_after=vc_cooldown,
+            )
 
-    return results, api_calls
+        try:
+            vc_entries, vc_calls = fetch_visual_crossing_forecasts(remaining_keys)
+            results.update(vc_entries)
+            _store_forecast_entries(vc_entries, min(VC_MAX_FORECAST_DAYS, clamped_days), time.time())
+        except QuotaExceededError as vc_exc:
+            raise UpstreamRateLimitError(
+                "Primary weather service is unavailable and fallback weather quota is exhausted. Try again later.",
+                retry_after=vc_exc.retry_after,
+            ) from vc_exc
+        except UpstreamRateLimitError as vc_exc:
+            _record_provider_cooldown("visual-crossing", vc_exc.retry_after, time.time())
+            retry_after = vc_exc.retry_after or getattr(primary_error, "retry_after", None)
+            raise UpstreamRateLimitError(
+                (
+                    f"Both Open-Meteo and Visual Crossing weather services are rate-limited. Please try again in {retry_after}s."
+                    if retry_after is not None
+                    else "Both Open-Meteo and Visual Crossing weather services are temporarily rate-limited. Please try again shortly."
+                ),
+                retry_after=retry_after,
+            ) from vc_exc
+        except (UpstreamTimeoutError, ExternalServiceError) as vc_exc:
+            if isinstance(primary_error, UpstreamRateLimitError):
+                raise UpstreamRateLimitError(
+                    "Open-Meteo is rate-limited and fallback weather service Visual Crossing is temporarily unavailable. Please try again shortly.",
+                    retry_after=primary_error.retry_after,
+                ) from vc_exc
+            raise ExternalServiceError(
+                "Both Open-Meteo and Visual Crossing weather services are temporarily unavailable. Please try again shortly.",
+                status_code=vc_exc.status_code,
+                error_code=vc_exc.error_code,
+            ) from vc_exc
+
+    sources: list[str] = []
+    for key in unique_keys:
+        entry = results.get(key)
+        if entry:
+            prov = entry.get("provider") or PRIMARY_PROVIDER
+            if prov not in sources:
+                sources.append(prov)
+
+    stats = {
+        "weather_api_calls": om_calls + vc_calls,
+        "open_meteo_api_calls": om_calls,
+        "visual_crossing_api_calls": vc_calls,
+        "weather_sources": sources,
+        "fallback_used": VISUAL_CROSSING_PROVIDER in sources,
+    }
+    return results, stats
+
+
+def fetch_hourly_forecasts(
+    coordinates: list[tuple[float, float]],
+    forecast_days: int = 3,
+) -> tuple[dict[tuple[float, float], dict[str, Any]], int]:
+    """Fetch and cache normalized hourly forecasts for unique coordinates.
+
+    Returns (forecasts_by_coord_key, api_calls_made).
+    Designed for reuse by both checkpoint risk evaluation and the 0-48h heatmap.
+    """
+    results, stats = fetch_hourly_forecasts_with_stats(coordinates, forecast_days=forecast_days)
+    return results, stats["weather_api_calls"]
 
 
 def _ceil_hour_utc(dt_utc: datetime) -> datetime:
@@ -535,7 +645,7 @@ def attach_weather_to_checkpoints(
         delta_days = math.ceil(max(0.0, (max_eta_utc - now_utc).total_seconds()) / 86400.0) + 1
         forecast_days = max(3, min(MAX_FORECAST_DAYS, delta_days))
 
-    forecasts, api_calls = fetch_hourly_forecasts(all_coords, forecast_days=forecast_days)
+    forecasts, stats = fetch_hourly_forecasts_with_stats(all_coords, forecast_days=forecast_days)
 
     for _, checkpoints, _ in routes_with_checkpoints:
         for cp in checkpoints:
@@ -543,6 +653,7 @@ def attach_weather_to_checkpoints(
             key = _coord_key(cp["latitude"], cp["longitude"])
             forecast = forecasts.get(key) or {}
             by_hour = forecast.get("by_hour") or {}
+            provider = forecast.get("provider") or PRIMARY_PROVIDER if forecast else None
 
             precip_hour_key = _ceil_hour_utc(eta_utc).isoformat()
             wind_hour_key = _nearest_hour_utc(eta_utc).isoformat()
@@ -564,6 +675,7 @@ def attach_weather_to_checkpoints(
 
             cp["weather"] = {
                 "available": len(missing_fields) == 0,
+                "source": provider,
                 "matched_wind_hour_utc": wind_hour_key if wind_entry else None,
                 "matched_precip_hour_utc": precip_hour_key if precip_entry else None,
                 "wind_speed_mph": wind_mph,
@@ -574,6 +686,10 @@ def attach_weather_to_checkpoints(
 
     return {
         "unique_coordinates_queried": len({ _coord_key(lat, lon) for lat, lon in all_coords }),
-        "weather_api_calls": api_calls,
+        "weather_api_calls": stats["weather_api_calls"],
+        "open_meteo_api_calls": stats["open_meteo_api_calls"],
+        "visual_crossing_api_calls": stats["visual_crossing_api_calls"],
+        "weather_sources": stats["weather_sources"],
+        "fallback_used": stats["fallback_used"],
         "forecast_days_requested": forecast_days,
     }

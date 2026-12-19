@@ -67,6 +67,14 @@ export function ForecastControls({
             <span className="font-medium text-slate-700">
               {formatDateTimeInZone(referenceTimestamp, activeTimezone)}
             </span>
+            {forecastData?.source ? (
+              <>
+                {" · "}
+                <span>
+                  Source: <strong className="font-medium text-slate-700">{forecastData.source}</strong>
+                </span>
+              </>
+            ) : null}
           </p>
         </div>
 
@@ -132,7 +140,7 @@ export function ForecastControls({
           className="mt-2.5 flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900"
         >
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-          <span>Fetching 49 hourly Open-Meteo corridor forecast frames...</span>
+          <span>Fetching 49 hourly corridor forecast frames...</span>
         </div>
       ) : null}
 

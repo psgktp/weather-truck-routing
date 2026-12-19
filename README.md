@@ -58,7 +58,7 @@ Long-haul and regional freight dispatches face weather hazards—such as crosswi
 | **Frontend** | React 19, Vite 8, Tailwind CSS v4, MapLibre GL JS 6, Lucide React |
 | **Basemap & Tiles** | OpenFreeMap (`https://tiles.openfreemap.org/styles/liberty`) |
 | **Backend** | Python 3.13, Django 5.2 LTS, Django REST Framework, `django-cors-headers`, `requests`, `python-dotenv`, Gunicorn (Linux production) |
-| **External APIs** | TomTom Search v2 (Geocoding), TomTom Routing v1 (Truck Routing), Open-Meteo Weather Forecast API |
+| **External APIs** | TomTom Search v2 (Geocoding), TomTom Routing v1 (Truck Routing), Open-Meteo Weather Forecast API (Primary), Visual Crossing Timeline Weather API (Fallback) |
 | **Shared Quota Store** | Upstash Redis REST API (atomic Lua fixed-window rate/quota reservation) |
 | **Testing** | Django `SimpleTestCase` + `unittest.mock` + `fakeredis`, Vitest + React Testing Library + `jsdom` |
 
@@ -80,6 +80,7 @@ flowchart LR
     API -- "EVAL Fixed-Window Quota\n(60s / 3600s / 86400s)" --> Redis
     API -- "HTTPS (Server-Side API Key)" --> TomTom
     API -- "HTTPS Batched Coords\n(15-min TTL Cache)" --> OpenMeteo
+    API -. "Automatic Failover (429 / Timeout / 5xx)\nTimeline API (unitGroup=us)" .-> VisualCrossing["Visual Crossing API\nFallback Weather Forecasts"]
 ```
 
 ### Interaction & Workflows
@@ -457,6 +458,7 @@ npm run dev -- --port 5173
 | Variable | Required | Default / Local Value | Purpose |
 | :--- | :---: | :--- | :--- |
 | `TOMTOM_API_KEY` | Yes | *(none)* | TomTom Search & Routing API key (never expose to frontend) |
+| `VISUAL_CROSSING_API_KEY` | Fallback | *(blank)* | Visual Crossing Timeline Weather API key for automatic failover on Open-Meteo `429`/timeout/`5xx` (never expose to frontend) |
 | `DJANGO_SECRET_KEY` | Prod | Insecure dev fallback when `DJANGO_DEBUG=True` | Django cryptographic secret (`>= 50` chars in prod) |
 | `DJANGO_DEBUG` | No | `False` (`True` recommended locally) | Enables local debug behavior; disabled in production |
 | `DJANGO_PRODUCTION` | No | `False` (auto-enabled if `RENDER=true`) | Enforces HTTPS redirects, HSTS, strict hosts, and Redis |
@@ -467,6 +469,7 @@ npm run dev -- --port 5173
 | `UPSTREAM_QUOTA_TOMTOM_ROUTING` | No | `12,60,150` | Minute, hour, day shared TomTom Routing call limits |
 | `UPSTREAM_QUOTA_TOMTOM_GEOCODING` | No | `45,140,350` | Minute, hour, day shared TomTom Geocoding call limits |
 | `UPSTREAM_QUOTA_OPEN_METEO` | No | `160,700,2200` | Minute, hour, day shared Open-Meteo location-batch limits |
+| `UPSTREAM_QUOTA_VISUAL_CROSSING` | No | `60,300,900` | Minute, hour, day shared Visual Crossing fallback location limits (below `1,000`/day free plan) |
 | `EXTERNAL_API_TIMEOUT_SECONDS` | No | `25` | HTTP timeout for TomTom and Open-Meteo requests |
 
 ### Frontend Environment Variables (`frontend/.env` — Public Bundle)
@@ -485,22 +488,22 @@ npm run dev -- --port 5173
 
 All automated backend and frontend tests mock TomTom, Open-Meteo, and Redis (`fakeredis`), so routine runs do not consume external API quotas.
 
-- **Django System Check & Backend Suite (65 tests):**
+- **Django System Check & Backend Suite (77 tests):**
   *(If `.env` defines live Upstash Redis credentials, clear them in the shell environment before running tests so local mocked tests do not reserve against live Redis.)*
   ```powershell
   $env:UPSTASH_REDIS_REST_URL=" "; $env:UPSTASH_REDIS_REST_TOKEN=" "; $env:DJANGO_DEBUG="True"
   .\.venv\Scripts\python.exe backend\manage.py check
   .\.venv\Scripts\python.exe backend\manage.py test routing_api.tests --verbosity=2
   ```
-  - Verified result: **65 passed** (`OK`).
+  - Verified result: **77 passed** (`OK`).
 
-- **React / Vitest Frontend Suite (16 tests across 6 files) & Production Build:**
+- **React / Vitest Frontend Suite (17 tests across 6 files) & Production Build:**
   ```powershell
   cd frontend
   npm test
   npm run build
   ```
-  - Verified result: **16 passed** (`6` test files), production bundle build succeeded.
+  - Verified result: **17 passed** (`6` test files), production bundle build succeeded.
 
 ### Standalone Validation Scripts
 
@@ -526,7 +529,8 @@ All automated backend and frontend tests mock TomTom, Open-Meteo, and Redis (`fa
 
 - **Batched Weather Requests:** Groups up to `40` coordinates per Open-Meteo HTTP call (`MAX_COORDS_PER_BATCH = 40`) with bounded retries (`MAX_RETRIES = 2`) on timeouts and `5xx` responses, stopping immediately on `429`.
 - **Coordinate Deduplication:** Checkpoint coordinates are rounded to 3 decimal places (`~110 m`) before querying Open-Meteo; corridor heatmap samples deduplicate onto a regular route-masked grid (`<= 40` cells).
-- **Multi-Tier Caching & Cooldown Respect:** Backend maintains a thread-safe, bounded LRU+TTL forecast cache (`256` entries, `15`-minute TTL) backed by fail-open Upstash Redis sharing across Gunicorn workers (`weather-truck-routing:forecast:*`), reuses cached multi-day forecasts for shorter horizons, logs Open-Meteo `429` diagnostics, propagates `Retry-After` / `X-RateLimit-Reset` headers, and enforces a service-scoped cooldown during active upstream rate limits. Frontend caches all 49 corridor forecast frames in React state.
+- **Automatic Weather Failover:** Checks cache first, queries Open-Meteo (primary), and automatically fails over to Visual Crossing Timeline Weather API (`unitGroup=us`, `include=hours`, bounded concurrency `2`, `preciptype`-aware liquid vs. frozen precipitation separation) whenever Open-Meteo is in cooldown or returns `429`, timeout, or `5xx`, preserving per-checkpoint and corridor `source` attribution.
+- **Multi-Tier Caching & Cooldown Respect:** Backend maintains a thread-safe, bounded LRU+TTL forecast cache (`256` entries, `15`-minute TTL) backed by fail-open Upstash Redis sharing across Gunicorn workers (`weather-truck-routing:forecast:*`), reuses cached multi-day forecasts for shorter horizons, logs provider `429` diagnostics, propagates `Retry-After` / `X-RateLimit-Reset` headers, and enforces service-scoped per-provider cooldowns (`weather-truck-routing:cooldown:*`). Frontend caches all 49 corridor forecast frames in React state.
 - **Shared Quota & Abuse Protection:** Combines per-peer DRF `ScopedRateThrottle`, a `1 MiB` request body limit, a `1,000`-checkpoint route cap, and atomic Upstash Redis Lua fixed-window quota enforcement across workers.
 - **Local Heatmap Updates:** Scrubbing the 0–48-hour slider or switching `Wind`/`Rain`/`Snow` modes updates only the existing MapLibre GeoJSON source inside `requestAnimationFrame`—triggering zero network requests, preserving map zoom/center, and leaving route recommendations untouched.
 
@@ -581,5 +585,5 @@ The application is deployed on **Render** (free tier):
 ## 14. Data Sources and Attribution
 
 - **Routing & Geocoding:** Powered by [TomTom](https://www.tomtom.com/) ([TomTom Developer Portal](https://developer.tomtom.com/)).
-- **Weather Forecasts:** Weather data provided by [Open-Meteo](https://open-meteo.com/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), normalized by the backend into mph and inches/hour.
+- **Weather Forecasts:** Primary weather data provided by [Open-Meteo](https://open-meteo.com/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); automatic fallback weather data powered by [Visual Crossing](https://www.visualcrossing.com/) (`Timeline Weather API`), normalized by the backend into mph and inches/hour with per-source transparency displayed in the UI.
 - **Basemap & Map Rendering:** Rendered with [MapLibre GL JS](https://maplibre.org/) using vector tiles and styles from [OpenFreeMap](https://openfreemap.org/#attribution), [OpenMapTiles](https://openmaptiles.org/), and [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors ([ODbL](https://opendatacommons.org/licenses/odbl/)).

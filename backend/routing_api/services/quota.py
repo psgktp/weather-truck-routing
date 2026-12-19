@@ -10,6 +10,7 @@ PROVIDER_NAMES = {
     "tomtom-routing": "TomTom Routing",
     "tomtom-geocoding": "TomTom Geocoding",
     "open-meteo": "Open-Meteo",
+    "visual-crossing": "Visual Crossing",
 }
 
 # Redis runs the check and writes without interleaving any other commands.

@@ -9,7 +9,13 @@ from django.conf import settings
 
 from routing_api.exceptions import MissingApiCredentialsError
 
-PLACEHOLDER_KEYS = {"", "your_tomtom_api_key_here", "changeme", "placeholder"}
+PLACEHOLDER_KEYS = {
+    "",
+    "your_tomtom_api_key_here",
+    "your_visual_crossing_api_key_here",
+    "changeme",
+    "placeholder",
+}
 
 
 @dataclass(frozen=True)
@@ -20,10 +26,42 @@ class TomTomConfig:
     timeout_seconds: int
 
 
+@dataclass(frozen=True)
+class VisualCrossingConfig:
+    api_key: str
+    base_url: str
+    timeout_seconds: int
+
+
 def is_tomtom_configured() -> bool:
     """Return True if a non-placeholder TomTom API key is configured."""
     key = getattr(settings, "TOMTOM_API_KEY", "").strip()
     return key.lower() not in PLACEHOLDER_KEYS
+
+
+def is_visual_crossing_configured() -> bool:
+    """Return True if a non-placeholder Visual Crossing API key is configured."""
+    key = getattr(settings, "VISUAL_CROSSING_API_KEY", "").strip()
+    return key.lower() not in PLACEHOLDER_KEYS
+
+
+def get_visual_crossing_config() -> VisualCrossingConfig:
+    """Return validated Visual Crossing config or raise MissingApiCredentialsError."""
+    api_key = getattr(settings, "VISUAL_CROSSING_API_KEY", "").strip()
+    if api_key.lower() in PLACEHOLDER_KEYS:
+        raise MissingApiCredentialsError(
+            "Fallback weather service credentials are not configured on the server."
+        )
+
+    return VisualCrossingConfig(
+        api_key=api_key,
+        base_url=getattr(
+            settings,
+            "VISUAL_CROSSING_BASE_URL",
+            "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline",
+        ).rstrip("/"),
+        timeout_seconds=int(getattr(settings, "EXTERNAL_API_TIMEOUT_SECONDS", 25)),
+    )
 
 
 def get_tomtom_config() -> TomTomConfig:

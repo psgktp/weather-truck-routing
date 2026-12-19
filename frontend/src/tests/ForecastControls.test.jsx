@@ -184,7 +184,7 @@ describe("ForecastControls and useCorridorForecast", () => {
     );
 
     expect(
-      screen.getByText(/Fetching 49 hourly Open-Meteo corridor forecast frames/i)
+      screen.getByText(/Fetching 49 hourly corridor forecast frames/i)
     ).toBeInTheDocument();
 
     rerender(
