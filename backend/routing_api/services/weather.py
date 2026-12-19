@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -37,7 +38,12 @@ CACHE_TTL_SECONDS = 900  # 15 minutes
 MAX_RETRIES = 2
 MAX_RETRY_AFTER_SECONDS = 86400
 REDIS_FORECAST_KEY_PREFIX = "weather-truck-routing:forecast"
-REDIS_COOLDOWN_KEY = "weather-truck-routing:cooldown:open-meteo"
+REDIS_COOLDOWN_KEY_PREFIX = "weather-truck-routing:cooldown:open-meteo"
+
+
+def _cooldown_redis_key() -> str:
+    scope = (os.environ.get("RENDER_SERVICE_ID", "") or "default").strip()
+    return f"{REDIS_COOLDOWN_KEY_PREFIX}:{scope}"
 
 _CACHE_LOCK = threading.Lock()
 _FORECAST_CACHE: OrderedDict[tuple[float, float], tuple[float, int, dict[str, Any]]] = OrderedDict()
@@ -162,7 +168,7 @@ def _get_active_cooldown_seconds(now_epoch: float) -> int | None:
         if _OPEN_METEO_COOLDOWN_UNTIL > now_epoch:
             return max(1, min(MAX_RETRY_AFTER_SECONDS, math.ceil(_OPEN_METEO_COOLDOWN_UNTIL - now_epoch)))
 
-    res = _redis_pipeline([["GET", REDIS_COOLDOWN_KEY]])
+    res = _redis_pipeline([["GET", _cooldown_redis_key()]])
     if res and isinstance(res[0], (str, int, float)):
         try:
             until_epoch = float(res[0])
@@ -183,7 +189,7 @@ def _record_open_meteo_cooldown(retry_after: int | None, now_epoch: float) -> No
     until_epoch = now_epoch + retry_after
     with _CACHE_LOCK:
         _OPEN_METEO_COOLDOWN_UNTIL = max(_OPEN_METEO_COOLDOWN_UNTIL, until_epoch)
-    _redis_pipeline([["SET", REDIS_COOLDOWN_KEY, f"{until_epoch:.3f}", "EX", retry_after]])
+    _redis_pipeline([["SET", _cooldown_redis_key(), f"{until_epoch:.3f}", "EX", retry_after]])
 
 
 def _rate_limit_message(retry_after: int | None) -> str:
