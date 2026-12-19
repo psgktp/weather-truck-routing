@@ -549,7 +549,14 @@ All automated backend and frontend tests mock TomTom, Open-Meteo, and Redis (`fa
 The application is deployed on **Render** (free tier):
 
 - **Live Frontend (Static Site):** https://weather-truck-routing-4fdk.onrender.com
-- **Live Backend (Web Service):** https://weather-truck-routing-backend-us.onrender.com (Health check: `/api/health/`)
+- **Live Backend (Web Service):** https://weather-truck-routing-backend-us.onrender.com
+- **Backend Health Endpoint:** https://weather-truck-routing-backend-us.onrender.com/api/health/ *(Note: All backend routes are mounted under `/api/`, so `/` returns `404 Not Found` by design.)*
+
+### Deployment Architecture
+
+- **Frontend Edge (Render Static Site):** Serves the production Vite/React bundle (`https://weather-truck-routing-4fdk.onrender.com`) over HTTPS. The browser fetches basemap styles, glyphs, and vector tiles directly from OpenFreeMap, and sends API requests (`GET /api/health/`, `GET /api/geocode/`, `POST /api/plan/`, `POST /api/forecast/corridor/`) to `VITE_API_BASE_URL`.
+- **Backend API (Render Web Service — Oregon):** Runs Django 5.2 + DRF under Gunicorn (`2` workers, `2` threads) behind Render's TLS proxy (`SECURE_PROXY_SSL_HEADER`, `SECURE_SSL_REDIRECT`, HSTS, strict `DJANGO_ALLOWED_HOSTS`, and HTTPS-only `CORS_ALLOWED_ORIGINS`). Holds `TOMTOM_API_KEY` and Upstash credentials strictly server-side.
+- **Shared Quota & Upstream Providers:** Reserves fixed-window budgets in Upstash Redis over HTTPS REST (`EVAL` Lua script) before calling TomTom Search/Routing (`verify=True`) and batched Open-Meteo forecasts (`verify=True`, `15`-minute in-memory TTL cache).
 
 ### Service Configuration
 
