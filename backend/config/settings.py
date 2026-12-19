@@ -153,7 +153,7 @@ UPSTREAM_QUOTA_LIMITS = {
     "tomtom-routing": quota_limits("UPSTREAM_QUOTA_TOMTOM_ROUTING", "12,60,150"),
     "tomtom-geocoding": quota_limits("UPSTREAM_QUOTA_TOMTOM_GEOCODING", "45,140,350"),
     "open-meteo": quota_limits("UPSTREAM_QUOTA_OPEN_METEO", "160,700,2200"),
-    "visual-crossing": quota_limits("UPSTREAM_QUOTA_VISUAL_CROSSING", "60,300,900"),
+    "visual-crossing": quota_limits("UPSTREAM_QUOTA_VISUAL_CROSSING", "150,450,900"),
 }
 
 # External API configuration

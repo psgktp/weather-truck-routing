@@ -50,6 +50,7 @@ def _mock_open_meteo_payload(
     }
 
 
+@override_settings(VISUAL_CROSSING_API_KEY="")
 class WeatherServiceTests(SimpleTestCase):
     def setUp(self):
         clear_weather_cache()

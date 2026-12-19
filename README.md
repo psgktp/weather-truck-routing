@@ -469,7 +469,7 @@ npm run dev -- --port 5173
 | `UPSTREAM_QUOTA_TOMTOM_ROUTING` | No | `12,60,150` | Minute, hour, day shared TomTom Routing call limits |
 | `UPSTREAM_QUOTA_TOMTOM_GEOCODING` | No | `45,140,350` | Minute, hour, day shared TomTom Geocoding call limits |
 | `UPSTREAM_QUOTA_OPEN_METEO` | No | `160,700,2200` | Minute, hour, day shared Open-Meteo location-batch limits |
-| `UPSTREAM_QUOTA_VISUAL_CROSSING` | No | `60,300,900` | Minute, hour, day shared Visual Crossing fallback location limits (below `1,000`/day free plan) |
+| `UPSTREAM_QUOTA_VISUAL_CROSSING` | No | `150,450,900` | Minute, hour, day shared Visual Crossing fallback location limits (below `1,000`/day free plan) |
 | `EXTERNAL_API_TIMEOUT_SECONDS` | No | `25` | HTTP timeout for TomTom and Open-Meteo requests |
 
 ### Frontend Environment Variables (`frontend/.env` — Public Bundle)

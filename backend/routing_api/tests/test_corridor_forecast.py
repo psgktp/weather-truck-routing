@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 import requests
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from django.utils import timezone as dj_tz
 from rest_framework.test import APIClient
 
@@ -98,6 +98,7 @@ class CorridorGridSamplingTests(SimpleTestCase):
         self.assertGreater(meta["cell_lat_deg"], 0.75)
 
 
+@override_settings(VISUAL_CROSSING_API_KEY="")
 class CorridorForecastEndpointTests(SimpleTestCase):
     def setUp(self):
         clear_weather_cache()
