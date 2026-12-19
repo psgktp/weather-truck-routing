@@ -2,7 +2,9 @@
 
 A full-stack commercial fleet decision-support application built as a technical recruitment assessment demonstration (Spotter AI Full Stack Developer assessment) that evaluates alternative truck routes against time-interpolated weather forecasts, cargo-dependent wind thresholds, and a 0–48-hour corridor weather heatmap.
 
-> **Hosted Application:** `[Pending deployment — URL will be added after Render deployment]`
+> **Hosted Application:** https://weather-truck-routing-4fdk.onrender.com
+> **Backend API:** https://weather-truck-routing-backend-us.onrender.com
+> *(Note: Hosted on Render's free tier; initial requests after inactivity may take ~30–60s due to cold start.)*
 
 ---
 
@@ -537,26 +539,35 @@ All automated backend and frontend tests mock TomTom, Open-Meteo, and Redis (`fa
 - **Conservative Segment Risk:** Segment risk takes the maximum risk of its two bounding checkpoints, which can overstate risk over long intervals (`50` mi) if localized weather sits near one endpoint.
 - **Corridor Heatmap Resolution:** Sampling is capped at `40` grid cells (`MAX_CORRIDOR_SAMPLES = 40`) with adaptive cell sizing (`0.20°` to `0.75°+`), showing discrete cell-center forecasts without spatial smoothing.
 - **Truck Profile & Cargo Limit:** Cargo load (`0–150,000 lb`) drives wind risk escalation without assuming an arbitrary tare weight. TomTom routing requests use a generic truck profile (`2.55 m` width, `4.0 m` height) without axle or bridge-formula weight inputs.
-- **Free-Tier Constraints:** Evaluation/freemium TomTom, Open-Meteo, and Upstash Redis quotas limit concurrent heavy traffic; cold multi-batch requests can incur noticeable latency.
+- **Free-Tier & Cold-Start Constraints:** Evaluation/freemium TomTom, Open-Meteo, and Upstash Redis quotas limit concurrent heavy traffic. On Render's free web service tier, the backend spins down after inactivity so the first request after idle periods can take ~30–60+ seconds to wake up, and shared regional outbound NAT IPs can occasionally trigger upstream Open-Meteo IP rate limits (`HTTP 429`).
 - **Decision-Support Disclaimer:** All route risk classifications and recommendations are forecast-based decision support derived from assessment rules and are not a guarantee of real-world road safety.
 
 ---
 
 ## 13. Deployment
 
-The repository is structured for deployment on **Render** (not yet deployed):
+The application is deployed on **Render** (free tier):
 
-- **Backend Web Service (Python / Gunicorn):**
-  - Root directory: `backend` (or run from repo root with `PYTHONPATH=backend`)
-  - Build command: `pip install -r requirements.txt`
-  - Start command: `gunicorn config.wsgi:application --chdir backend`
-  - Required environment variables: `RENDER=true` (set automatically by Render), `DJANGO_PRODUCTION=True`, `DJANGO_SECRET_KEY` (50+ random chars), `DJANGO_ALLOWED_HOSTS` (your Render backend host), `CORS_ALLOWED_ORIGINS` (your HTTPS frontend origin), `TOMTOM_API_KEY`, `UPSTASH_REDIS_REST_URL`, and `UPSTASH_REDIS_REST_TOKEN`.
-  - Health check path: `/api/health/` (exempt from SSL redirect for internal ingress checks).
-- **Frontend Static Site (Vite):**
+- **Live Frontend (Static Site):** https://weather-truck-routing-4fdk.onrender.com
+- **Live Backend (Web Service):** https://weather-truck-routing-backend-us.onrender.com (Health check: `/api/health/`)
+
+### Service Configuration
+
+- **Backend Web Service (`weather-truck-routing-backend-us` — Python 3 / Gunicorn, Free Plan):**
+  - Branch: `main`
+  - Root directory: *(blank — `requirements.txt` is at the repository root)*
+  - Build command: `python -m pip install -r requirements.txt`
+  - Start command: `python -m gunicorn --chdir backend --bind "0.0.0.0:$PORT" --workers 2 --threads 2 --timeout 120 config.wsgi:application`
+  - Health check path: `/api/health/` (exempt from SSL redirect for internal ingress checks)
+  - Environment variables: `RENDER=true` (set automatically by Render), `PYTHON_VERSION=3.13.15`, `DJANGO_DEBUG=False`, `DJANGO_PRODUCTION=True`, `DJANGO_SECRET_KEY` (50+ random chars), `DJANGO_ALLOWED_HOSTS` (assigned backend hostname), `CORS_ALLOWED_ORIGINS` (assigned HTTPS frontend origin), `TOMTOM_API_KEY`, `UPSTASH_REDIS_REST_URL`, and `UPSTASH_REDIS_REST_TOKEN`.
+- **Frontend Static Site (`weather-truck-routing` — Vite, Free Plan):**
+  - Branch: `main`
   - Root directory: `frontend`
   - Build command: `npm ci && npm run build`
   - Publish directory: `dist`
-  - Build-time environment variable: `VITE_API_BASE_URL=https://<your-backend-service>.onrender.com`
+  - Build-time environment variables: `NODE_VERSION=22.12.0`, `VITE_API_BASE_URL=https://weather-truck-routing-backend-us.onrender.com` (never add TomTom, Upstash, or Django secrets to `VITE_*` variables).
+
+> **Cold-Start Note:** Render free-tier web services sleep after inactivity. If the header initially shows a connection check or takes ~30–60s on first load, allow the backend instance to wake up.
 
 ---
 
