@@ -40,18 +40,21 @@ class UpstreamRateLimitError(ExternalServiceError):
     status_code = status.HTTP_429_TOO_MANY_REQUESTS
     error_code = "upstream_rate_limit"
 
+    def __init__(self, message: str, retry_after: int | None = None):
+        self.retry_after = retry_after
+        super().__init__(message)
+
 
 class QuotaExceededError(UpstreamRateLimitError):
     error_code = "upstream_quota_exhausted"
 
     def __init__(self, provider: str, retry_after: int | None):
-        self.retry_after = retry_after
         message = (
             f"The demo's {provider} usage limit is temporarily exhausted. Try again later."
             if retry_after is not None
             else f"This {provider} request exceeds the demo's per-window usage limit."
         )
-        super().__init__(message)
+        super().__init__(message, retry_after=retry_after)
 
 
 class QuotaUnavailableError(ExternalServiceError):
@@ -76,7 +79,7 @@ def custom_exception_handler(exc: Exception, context: dict[str, Any]) -> Respons
     """Return consistent, sanitized JSON error responses without stack traces."""
     if isinstance(exc, ExternalServiceError):
         headers = {}
-        if isinstance(exc, QuotaExceededError) and exc.retry_after is not None:
+        if isinstance(exc, UpstreamRateLimitError) and exc.retry_after is not None:
             headers["Retry-After"] = str(exc.retry_after)
         return Response(
             {

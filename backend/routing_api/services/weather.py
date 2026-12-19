@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 from django.conf import settings
@@ -31,15 +35,161 @@ MAX_FORECAST_DAYS = 16
 CACHE_MAX_ENTRIES = 256
 CACHE_TTL_SECONDS = 900  # 15 minutes
 MAX_RETRIES = 2
+MAX_RETRY_AFTER_SECONDS = 86400
+REDIS_FORECAST_KEY_PREFIX = "weather-truck-routing:forecast"
+REDIS_COOLDOWN_KEY = "weather-truck-routing:cooldown:open-meteo"
 
 _CACHE_LOCK = threading.Lock()
-_FORECAST_CACHE: OrderedDict[tuple[float, float, int], tuple[float, dict[str, Any]]] = OrderedDict()
+_FORECAST_CACHE: OrderedDict[tuple[float, float], tuple[float, int, dict[str, Any]]] = OrderedDict()
+_OPEN_METEO_COOLDOWN_UNTIL = 0.0
 
 
 def clear_weather_cache() -> None:
-    """Clear the bounded weather cache (useful for deterministic testing)."""
+    """Clear the bounded weather cache and upstream cooldown (useful for testing)."""
+    global _OPEN_METEO_COOLDOWN_UNTIL
     with _CACHE_LOCK:
         _FORECAST_CACHE.clear()
+        _OPEN_METEO_COOLDOWN_UNTIL = 0.0
+
+
+def _redis_cache_config() -> tuple[str, str] | None:
+    """Return Upstash Redis REST config for shared caching when a real endpoint is set."""
+    url = (getattr(settings, "UPSTASH_REDIS_REST_URL", "") or "").strip().rstrip("/")
+    token = (getattr(settings, "UPSTASH_REDIS_REST_TOKEN", "") or "").strip()
+    if not (url and token):
+        return None
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.hostname.endswith(".invalid"):
+        return None
+    return url, token
+
+
+def _redis_pipeline(commands: list[list[Any]]) -> list[Any] | None:
+    """Execute a fail-open Upstash Redis REST pipeline for cache/cooldown sharing."""
+    cfg = _redis_cache_config()
+    if cfg is None or not commands:
+        return None
+    url, token = cfg
+    try:
+        response = requests.post(
+            f"{url}/pipeline",
+            json=commands,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=2,
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+        if not isinstance(payload, list) or len(payload) != len(commands):
+            return None
+        return [
+            item.get("result") if isinstance(item, dict) and "error" not in item else None
+            for item in payload
+        ]
+    except (requests.RequestException, ValueError, TypeError):
+        return None
+
+
+def _forecast_redis_key(coord: tuple[float, float]) -> str:
+    return f"{REDIS_FORECAST_KEY_PREFIX}:{coord[0]}:{coord[1]}"
+
+
+def _parse_retry_after_seconds(response: Any, now_epoch: float) -> tuple[int | None, dict[str, str]]:
+    """Extract Retry-After or X-RateLimit-Reset seconds and safe diagnostic headers."""
+    raw_headers = getattr(response, "headers", None)
+    if not isinstance(raw_headers, Mapping):
+        return None, {}
+
+    lowered: dict[str, str] = {}
+    for k, v in raw_headers.items():
+        if isinstance(k, str) and isinstance(v, (str, int, float)):
+            lowered[k.lower()] = str(v).strip()
+
+    diag = {
+        key: lowered[key]
+        for key in ("retry-after", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-window", "x-ratelimit-reset")
+        if key in lowered
+    }
+
+    retry_after: int | None = None
+    ra_raw = lowered.get("retry-after")
+    if ra_raw:
+        try:
+            retry_after = max(1, min(MAX_RETRY_AFTER_SECONDS, math.ceil(float(ra_raw))))
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(ra_raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delta = math.ceil(dt.timestamp() - now_epoch)
+                if delta > 0:
+                    retry_after = min(MAX_RETRY_AFTER_SECONDS, delta)
+            except (ValueError, TypeError, OverflowError):
+                retry_after = None
+
+    if retry_after is None and "x-ratelimit-reset" in lowered:
+        try:
+            reset_epoch = float(lowered["x-ratelimit-reset"])
+            delta = math.ceil(reset_epoch - now_epoch)
+            if delta > 0:
+                retry_after = min(MAX_RETRY_AFTER_SECONDS, delta)
+            elif reset_epoch >= now_epoch - 5:
+                retry_after = 1
+        except (ValueError, OverflowError):
+            retry_after = None
+
+    return retry_after, diag
+
+
+def _extract_rate_limit_reason(response: Any) -> str | None:
+    """Safely extract Open-Meteo's JSON error reason for diagnostics."""
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        return None
+    if isinstance(payload, dict):
+        reason = payload.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()[:200]
+    return None
+
+
+def _get_active_cooldown_seconds(now_epoch: float) -> int | None:
+    """Return remaining Open-Meteo cooldown seconds if an upstream retry interval is active."""
+    global _OPEN_METEO_COOLDOWN_UNTIL
+    with _CACHE_LOCK:
+        if _OPEN_METEO_COOLDOWN_UNTIL > now_epoch:
+            return max(1, min(MAX_RETRY_AFTER_SECONDS, math.ceil(_OPEN_METEO_COOLDOWN_UNTIL - now_epoch)))
+
+    res = _redis_pipeline([["GET", REDIS_COOLDOWN_KEY]])
+    if res and isinstance(res[0], (str, int, float)):
+        try:
+            until_epoch = float(res[0])
+        except (ValueError, TypeError):
+            return None
+        if until_epoch > now_epoch:
+            with _CACHE_LOCK:
+                _OPEN_METEO_COOLDOWN_UNTIL = max(_OPEN_METEO_COOLDOWN_UNTIL, until_epoch)
+            return max(1, min(MAX_RETRY_AFTER_SECONDS, math.ceil(until_epoch - now_epoch)))
+    return None
+
+
+def _record_open_meteo_cooldown(retry_after: int | None, now_epoch: float) -> None:
+    """Persist Open-Meteo's retry interval locally and across workers when provided."""
+    global _OPEN_METEO_COOLDOWN_UNTIL
+    if retry_after is None or retry_after <= 0:
+        return
+    until_epoch = now_epoch + retry_after
+    with _CACHE_LOCK:
+        _OPEN_METEO_COOLDOWN_UNTIL = max(_OPEN_METEO_COOLDOWN_UNTIL, until_epoch)
+    _redis_pipeline([["SET", REDIS_COOLDOWN_KEY, f"{until_epoch:.3f}", "EX", retry_after]])
+
+
+def _rate_limit_message(retry_after: int | None) -> str:
+    if retry_after is not None:
+        return f"Weather service rate limit exceeded. Please try again in {retry_after}s."
+    return "Weather service rate limit exceeded. Please try again shortly."
 
 
 def _coord_key(lat: float, lon: float) -> tuple[float, float]:
@@ -210,9 +360,20 @@ def _request_open_meteo_batch(
             )
 
         if response.status_code == 429:
-            raise UpstreamRateLimitError(
-                "Weather service rate limit exceeded. Please try again shortly."
+            now_epoch = time.time()
+            retry_after, diag = _parse_retry_after_seconds(response, now_epoch)
+            reason = _extract_rate_limit_reason(response)
+            logger.warning(
+                "Open-Meteo returned HTTP 429 (retry_after=%s, limit=%s, remaining=%s, window=%s, reset=%s, reason=%s)",
+                retry_after,
+                diag.get("x-ratelimit-limit"),
+                diag.get("x-ratelimit-remaining"),
+                diag.get("x-ratelimit-window"),
+                diag.get("x-ratelimit-reset"),
+                reason,
             )
+            _record_open_meteo_cooldown(retry_after, now_epoch)
+            raise UpstreamRateLimitError(_rate_limit_message(retry_after), retry_after=retry_after)
         if response.status_code >= 500 and attempt < MAX_RETRIES:
             time.sleep(0.3 * (attempt + 1))
             continue
@@ -247,17 +408,59 @@ def fetch_hourly_forecasts(
 
     results: dict[tuple[float, float], dict[str, Any]] = {}
     missing_keys: list[tuple[float, float]] = []
-    now_mono = time.monotonic()
+    now_epoch = time.time()
 
     with _CACHE_LOCK:
         for key in unique_keys:
-            cache_key = (key[0], key[1], clamped_days)
-            cached = _FORECAST_CACHE.get(cache_key)
-            if cached is not None and (now_mono - cached[0]) < CACHE_TTL_SECONDS:
-                _FORECAST_CACHE.move_to_end(cache_key)
-                results[key] = cached[1]
+            cached = _FORECAST_CACHE.get(key)
+            if (
+                cached is not None
+                and (now_epoch - cached[0]) < CACHE_TTL_SECONDS
+                and cached[1] >= clamped_days
+            ):
+                _FORECAST_CACHE.move_to_end(key)
+                results[key] = cached[2]
             else:
                 missing_keys.append(key)
+
+    # Check shared Redis cache for cross-worker reuse before hitting Open-Meteo.
+    if missing_keys:
+        redis_results = _redis_pipeline([["GET", _forecast_redis_key(k)] for k in missing_keys])
+        if redis_results is not None:
+            still_missing: list[tuple[float, float]] = []
+            with _CACHE_LOCK:
+                for key, raw_entry in zip(missing_keys, redis_results):
+                    loaded: dict[str, Any] | None = None
+                    if isinstance(raw_entry, str):
+                        try:
+                            parsed = json.loads(raw_entry)
+                            fetched_at = parsed.get("fetched_at")
+                            cached_days = parsed.get("days")
+                            data = parsed.get("data")
+                            if (
+                                isinstance(fetched_at, (int, float))
+                                and isinstance(cached_days, int)
+                                and isinstance(data, dict)
+                                and (now_epoch - fetched_at) < CACHE_TTL_SECONDS
+                                and cached_days >= clamped_days
+                            ):
+                                loaded = data
+                                _FORECAST_CACHE[key] = (float(fetched_at), cached_days, data)
+                                _FORECAST_CACHE.move_to_end(key)
+                                while len(_FORECAST_CACHE) > CACHE_MAX_ENTRIES:
+                                    _FORECAST_CACHE.popitem(last=False)
+                        except (ValueError, TypeError, AttributeError):
+                            loaded = None
+                    if loaded is not None:
+                        results[key] = loaded
+                    else:
+                        still_missing.append(key)
+            missing_keys = still_missing
+
+    if missing_keys:
+        cooldown = _get_active_cooldown_seconds(now_epoch)
+        if cooldown is not None:
+            raise UpstreamRateLimitError(_rate_limit_message(cooldown), retry_after=cooldown)
 
     api_calls = 0
     for start in range(0, len(missing_keys), MAX_COORDS_PER_BATCH):
@@ -265,16 +468,24 @@ def fetch_hourly_forecasts(
         raw_batch = _request_open_meteo_batch(batch, clamped_days)
         api_calls += 1
 
-        now_mono = time.monotonic()
+        now_epoch = time.time()
+        redis_writes: list[list[Any]] = []
         with _CACHE_LOCK:
             for coord, raw_loc in zip(batch, raw_batch):
                 normalized = _normalize_location_forecast(raw_loc)
                 results[coord] = normalized
-                cache_key = (coord[0], coord[1], clamped_days)
-                _FORECAST_CACHE[cache_key] = (now_mono, normalized)
-                _FORECAST_CACHE.move_to_end(cache_key)
+                _FORECAST_CACHE[coord] = (now_epoch, clamped_days, normalized)
+                _FORECAST_CACHE.move_to_end(coord)
                 while len(_FORECAST_CACHE) > CACHE_MAX_ENTRIES:
                     _FORECAST_CACHE.popitem(last=False)
+                redis_writes.append([
+                    "SET",
+                    _forecast_redis_key(coord),
+                    json.dumps({"fetched_at": now_epoch, "days": clamped_days, "data": normalized}),
+                    "EX",
+                    CACHE_TTL_SECONDS,
+                ])
+        _redis_pipeline(redis_writes)
 
     return results, api_calls
 
